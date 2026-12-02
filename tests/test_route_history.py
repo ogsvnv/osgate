@@ -21,7 +21,7 @@ def ready(server_id, priority=100, delay=30, status=True):
 def test_events_persist_migration_filter_and_retention(setup):
     cfg, db = setup
     with db.engine.connect() as conn:
-        assert conn.exec_driver_sql('select version_num from alembic_version').scalar() == '0004'
+        assert conn.exec_driver_sql('select version_num from alembic_version').scalar() == '0005'
         assert db.engine.dialect.has_table(conn, 'route_events')
     with db.session() as session:
         session.add_all([
@@ -182,7 +182,7 @@ def test_upgrade_existing_revision_0003_keeps_previous_tables(tmp_path):
     db.initialize()
     with db.engine.connect() as connection:
         assert connection.exec_driver_sql(
-            'SELECT version_num FROM alembic_version').scalar()=='0004'
+            'SELECT version_num FROM alembic_version').scalar()=='0005'
         assert connection.exec_driver_sql(
             "SELECT message FROM events WHERE category='TEST'").scalar() == 'preserve-existing-event'
         assert db.engine.dialect.has_table(connection,'route_events')

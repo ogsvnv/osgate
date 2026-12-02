@@ -93,7 +93,9 @@ async def test_trust_existing_server_with_explicit_fingerprint_and_auth_failure(
     cfg,db=setup
     cfg.socks_port=await free_port()
     original=cfg.ssh_directory/'original_known_hosts'
-    original.write_text('OLD TRUST\n')
+    original_key = asyncssh.generate_private_key('ssh-ed25519')
+    original_line = 'gamma.example ' + original_key.export_public_key().decode()
+    original.write_text(original_line)
     key_file=cfg.ssh_directory/'key'
     key_file.write_bytes(asyncssh.generate_private_key('ssh-ed25519').export_private_key())
     with db.session() as session:
@@ -103,7 +105,7 @@ async def test_trust_existing_server_with_explicit_fingerprint_and_auth_failure(
     current=asyncssh.import_public_key(asyncssh.generate_private_key('ssh-ed25519').export_public_key())
     async def remote_key(host,port,timeout):
         return current,current.get_fingerprint()
-    async def no_auth(record,settings):
+    async def no_auth(record, settings, attempt):
         raise asyncssh.PermissionDenied('denied')
     monkeypatch.setattr('osgate.web_v1.preview_host_key',remote_key)
     monkeypatch.setattr('osgate.hostkey_trust.preview_host_key',remote_key)
@@ -123,6 +125,8 @@ async def test_trust_existing_server_with_explicit_fingerprint_and_auth_failure(
             assert page.status_code==200
             assert current.get_fingerprint() in page.text
             assert 'НЕ ЯВЛЯЕТСЯ ДОВЕРЕННЫМ' in page.text
+            assert original_key.get_fingerprint() in page.text
+            assert 'confirm_replacement' in page.text
             token=re.search(r'name="csrf" value="([^"]+)"',page.text).group(1)
             form={'csrf':token,'verified_fingerprint':current.get_fingerprint(),
                   'confirmed':'yes'}
@@ -130,6 +134,9 @@ async def test_trust_existing_server_with_explicit_fingerprint_and_auth_failure(
                          data={**form,'csrf':'invalid'})).status_code==403
             assert (await http.post('/servers/1/hostkey',
                          data={**form,'confirmed':''})).status_code==400
+            blocked = await http.post('/servers/1/hostkey', data=form)
+            assert 'Подтвердите замену' in blocked.text
+            form['confirm_replacement'] = 'yes'
             invalid=await http.post('/servers/1/hostkey',
                          data={**form,'verified_fingerprint':'SHA256:fake'})
             assert invalid.status_code==200
@@ -139,10 +146,10 @@ async def test_trust_existing_server_with_explicit_fingerprint_and_auth_failure(
             success=await http.post('/servers/1/hostkey',data=form)
             assert success.status_code==200
             assert 'Ключ SSH-сервера подтверждён' in success.text
-            assert 'PermissionDenied' in success.text
+            assert 'Журнал попытки' in success.text
             now=db.servers()[0]['known_hosts_file']
             assert now!=str(original)
-            assert original.read_text()=='OLD TRUST\n'
+            assert original.read_text() == original_line
             assert os.path.isfile(now)
             assert 'gamma.example ssh-ed25519 ' in open(now).read()
 
@@ -165,6 +172,9 @@ async def test_add_new_server_with_explicit_verified_hostkey(setup,monkeypatch):
         assert record['known_hosts_file'].startswith(str(cfg.ssh_hostkeys_directory))
         return Conn()
     monkeypatch.setattr('osgate.web.connect_ssh',connect)
+    async def network_ok(self, record, settings):
+        pass
+    monkeypatch.setattr('osgate.ssh_setup.SetupAttempt.check_network', network_ok)
     app=create_app(cfg)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
@@ -176,7 +186,7 @@ async def test_add_new_server_with_explicit_verified_hostkey(setup,monkeypatch):
                                           'password':'secret-admin-password'})
             page=await http.get('/servers')
             token=re.search(r'name="csrf" value="([^"]+)"',page.text).group(1)
-            assert 'Показать SHA256-отпечаток' in page.text
+            assert 'Подключить сервер' in page.text
             got=await http.post('/api/ssh/hostkey-preview',data={
                 'csrf':token,'host':'gamma.example','port':'22'})
             assert got.json()['fingerprint']==current.get_fingerprint()
@@ -184,8 +194,16 @@ async def test_add_new_server_with_explicit_verified_hostkey(setup,monkeypatch):
                         username='user',key_file='/ssh/key',known_hosts_file='/ssh/known_hosts',
                         priority='1',weight='1',csrf=token)
             rejected=await http.post('/servers/new',data={
-                **fields,'confirm_hostkey':'yes','verified_fingerprint':'SHA256:fake'})
-            assert rejected.status_code==200
+                **fields,'confirm_hostkey':'yes','verified_fingerprint':'SHA256:fake',
+                'ssh_password':'password-must-not-echo'})
+            assert rejected.status_code == 200
+            assert 'value="gamma.example"' in rejected.text
+            assert 'password-must-not-echo' not in rejected.text
+            attempt_url = re.search(r'href="(/logs\?attempt=[a-f0-9]{32})"', rejected.text).group(1)
+            matching = await http.get(attempt_url + '&server=new&level=error&period=1')
+            assert 'Отпечаток не совпал' in matching.text
+            assert 'password-must-not-echo' not in matching.text
+            assert 'Отпечаток не совпал' not in (await http.get(attempt_url + '&server=other')).text
             assert not db.servers()
             assert not cfg.ssh_hostkeys_directory.exists()
             created=await http.post('/servers/new',data={

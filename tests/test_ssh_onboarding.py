@@ -125,7 +125,7 @@ async def test_web_onboarding_requires_admin_csrf_and_confirmation(setup, monkey
     calls = []
     async def fake_enroll(record, settings, password):
         calls.append((record["id"] if "id" in record else record["host"], password))
-    async def fake_probe(record, settings):
+    async def fake_probe(record, settings, attempt):
         calls.append(("probe", record["host"]))
     monkeypatch.setattr("osgate.web_v1.enroll_public_key", fake_enroll)
     monkeypatch.setattr("osgate.web_v1.probe_ssh", fake_probe)
@@ -195,10 +195,20 @@ async def test_enrollment_throttled_and_password_not_exposed(setup, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_new_server_can_enroll_key_before_initial_ssh_probe(setup, monkeypatch):
+async def test_enrollment_then_server_connection(setup, monkeypatch):
     cfg, db = setup
     cfg.socks_port = await free_port()
     app = create_app(cfg)
+    key_path = cfg.ssh_directory / "id_ed25519"
+    key_path.write_bytes(asyncssh.generate_private_key("ssh-ed25519").export_private_key())
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+    fingerprint = host_key.get_fingerprint()
+
+    async def preview(host, port, timeout):
+        return host_key, fingerprint
+
+    monkeypatch.setattr("osgate.web.preview_host_key", preview)
+    monkeypatch.setattr("osgate.hostkey_trust.preview_host_key", preview)
     calls = []
     async def fake_enroll(record, settings, password):
         calls.append(("enroll", record["host"], password))
@@ -215,6 +225,9 @@ async def test_new_server_can_enroll_key_before_initial_ssh_probe(setup, monkeyp
         return FakeConn()
     monkeypatch.setattr("osgate.ssh_onboarding.enroll_public_key", fake_enroll)
     monkeypatch.setattr("osgate.web.connect_ssh", fake_connect)
+    async def network_ok(self, record, settings):
+        pass
+    monkeypatch.setattr("osgate.ssh_setup.SetupAttempt.check_network", network_ok)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(
                 app=app, client=("127.0.0.1", 49146)),
@@ -224,18 +237,42 @@ async def test_new_server_can_enroll_key_before_initial_ssh_probe(setup, monkeyp
             await h.post("/login", data={"username": "admin",
                          "password": "secret-admin-password", "csrf": token})
             page = await h.get("/servers")
-            assert "Настроить SSH-доступ через пароль при добавлении" in page.text
-            token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+            assert 'href="/servers/add-key"' in page.text
+            assert 'href="/servers/connect"' in page.text
+            assert "Добавленные ключи" in page.text
+            assert "Действия" in page.text
+            assert 'name="ssh_password"' not in page.text
+
+            enrollment_form = await h.get("/servers/add-key")
+            assert "Скопировать публичный ключ" in enrollment_form.text
+            assert "PRIVATE KEY" not in enrollment_form.text
+            token = re.search(r'name="csrf" value="([^"]+)"', enrollment_form.text).group(1)
             payload = dict(csrf=token, name="new-host", host="ssh.example",
-                           port="2222", username="sshuser", priority="10", weight="1",
-                           key_file="/ssh/key", known_hosts_file="/ssh/known_hosts",
-                           install_key="yes", ssh_password="one-time-secret")
-            result=await h.post("/servers/new", data=payload)
-            assert result.status_code == 303
-            assert calls[0] == ("enroll", "ssh.example", "one-time-secret")
-            assert calls[1] == ("ssh", "ssh.example")
-            assert calls[2][0] == "forward"
-            assert "one-time-secret" not in str(db.servers())
+                           port="2222", username="sshuser")
+            preview_form = await h.post("/servers/add-key", data=payload)
+            assert fingerprint in preview_form.text
+            assert calls == []
+
+            result = await h.post("/servers/add-key", data={
+                **payload, "confirm_hostkey": "yes", "verified_fingerprint": fingerprint,
+                "ssh_password": "one-time-secret",
+            })
+            assert "Ключ добавлен" in result.text
+            assert "one-time-secret" not in result.text
+            assert calls == [("enroll", "ssh.example", "one-time-secret"), ("ssh", "ssh.example")]
+            assert len(db.ssh_key_enrollments()) == 1
+            assert "one-time-secret" not in str(db.ssh_key_enrollments())
+            assert not db.servers()
+            listing = await h.get("/servers")
+            assert str(key_path) in listing.text
+            assert "new-host" in listing.text
+
+            connection = await h.get("/servers/connect")
+            assert 'name="ssh_password"' not in connection.text
+            connected = await h.post("/servers/connect", data={**payload, "key_file": str(key_path)})
+            assert connected.status_code == 303
+            assert calls[2] == ("ssh", "ssh.example")
+            assert calls[3][0] == "forward"
             assert db.servers()[0]["name"] == "new-host"
 
 

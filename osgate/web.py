@@ -1,21 +1,25 @@
 """Russian-language administrative UI with separate authorization and CSRF checks."""
 import asyncio
 import ipaddress
+import re
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 from fastapi import Request, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from jinja2 import Environment, BaseLoader, select_autoescape
 from sqlalchemy import select, desc
+from sqlalchemy.dialects.sqlite import insert
 
-from .database import Admin, Client, SSHServer, Routing, Event, Audit, hasher
+from .database import Admin, Client, SSHServer, Routing, Event, Audit, SSHKeyEnrollment, hasher
 from .routing import MODES
 from .ssh import connect_ssh
 from .dashboard_charts import DASHBOARD_CHARTS_HTML, DASHBOARD_CHARTS_CSS, DASHBOARD_CHARTS_JS
 from .traffic_format import human_bytes, human_uptime
+from .ssh_setup import SetupAttempt
+from .ssh_onboarding import EnrollmentError, credential_path, derive_public_key
 from .hostkey_trust import HostKeyError, preview_host_key, verify_and_stage
 
 TEMPLATE = Environment(loader=BaseLoader(), autoescape=select_autoescape(default=True)).from_string('''
@@ -24,7 +28,7 @@ TEMPLATE = Environment(loader=BaseLoader(), autoescape=select_autoescape(default
 <style>
 :root{color-scheme:dark;--bg:#10131b;--panel:#1b2030;--line:#363d50;--fg:#eef2fa;--soft:#a7b5cd;--accent:#7c9dff;--red:#f66;--green:#59d394}
 @media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f6f7fa;--panel:white;--line:#d8deea;--fg:#182034;--soft:#525d76;--accent:#3455c5;--red:#b11;--green:#18794e}}
-*{box-sizing:border-box}body{background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif;margin:0}header{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 22px;background:var(--panel);border-bottom:1px solid var(--line)}header strong{font-size:20px;margin-right:12px}nav{display:flex;flex-wrap:wrap;gap:8px}a{color:var(--accent);text-decoration:none}nav a{padding:7px 10px;border-radius:6px}nav a:hover{background:var(--bg)}main{max-width:1280px;margin:24px auto;padding:0 16px}h1{font-size:26px}h2{font-size:18px}section,.card{padding:18px;margin:16px 0;border:1px solid var(--line);border-radius:12px;background:var(--panel)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}.grid .card{margin:0}small,.muted{color:var(--soft)}table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}td,th{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}table{display:block;overflow-x:auto}input,select,button{background:var(--bg);color:var(--fg);padding:9px;border:1px solid var(--line);border-radius:6px;margin:3px;max-width:100%}button{background:var(--accent);color:white;border:0;cursor:pointer}button.danger{background:var(--red);color:#141414}.status{font-weight:700}.ONLINE{color:var(--green)}.OFFLINE{color:var(--red)}.DEGRADED,.CONNECTING,.RECONNECTING{color:#daa032}.inline{display:inline}.notice{color:var(--red)}label{display:inline-block;margin:5px 8px 5px 0}.stack label{display:block}form{margin:8px 0}input[type=number]{width:95px}input[type=checkbox]{width:auto}code{color:var(--accent)}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif;margin:0}header{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 22px;background:var(--panel);border-bottom:1px solid var(--line)}header strong{font-size:20px;margin-right:12px}nav{display:flex;flex-wrap:wrap;gap:8px}a{color:var(--accent);text-decoration:none}nav a{padding:7px 10px;border-radius:6px}nav a:hover{background:var(--bg)}main{max-width:1280px;margin:24px auto;padding:0 16px}h1{font-size:26px}h2{font-size:18px}section,.card{padding:18px;margin:16px 0;border:1px solid var(--line);border-radius:12px;background:var(--panel)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}.grid .card{margin:0}small,.muted{color:var(--soft)}table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}td,th{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}table{display:block;overflow-x:auto}input,select,button{background:var(--bg);color:var(--fg);padding:9px;border:1px solid var(--line);border-radius:6px;margin:3px;max-width:100%}button{background:var(--accent);color:white;border:0;cursor:pointer}.button{display:inline-block;background:var(--accent);color:white;padding:9px 12px;border-radius:6px;margin:3px}button.danger{background:var(--red);color:#141414}.status{font-weight:700}.ONLINE{color:var(--green)}.OFFLINE{color:var(--red)}.DEGRADED,.CONNECTING,.RECONNECTING{color:#daa032}.inline{display:inline}.notice{color:var(--red)}label{display:inline-block;margin:5px 8px 5px 0}.stack label{display:block}form{margin:8px 0}input[type=number]{width:95px}input[type=checkbox]{width:auto}code{color:var(--accent)}
 </style></head><body><header><strong>◈ OSGate</strong>{% if logged_in %}<nav>
 <a href="/">Обзор</a><a href="/servers">SSH-серверы</a><a href="/clients">Клиенты</a><a href="/routing">Маршрутизация</a><a href="/route-history">История маршрутов</a><a href="/connections">Соединения</a><a href="/logs">Журнал</a><a href="/settings">Настройки</a></nav><form method="post" action="/logout" style="margin-left:auto"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Выход</button></form>{% endif %}</header>
 <main><h1>{{ title }}</h1>{% if error %}<p class="notice">{{ error }}</p>{% endif %}{{ body | safe }}</main></body></html>''')
@@ -81,6 +85,11 @@ def esc_input(name, value='', typ='text', required=False, **other):
     more = ' '.join(f'{safe(k)}="{safe(v)}"' for k, v in other.items())
     return (f'<label>{safe(name)} <input type="{typ}" name="{safe(name)}" '
             f'value="{safe(value)}" {"required" if required else ""} {more}></label>')
+
+
+def setup_error(attempt):
+    return (f'<p><a href="/logs?attempt={attempt.id}">'
+            f'Журнал попытки {attempt.id}</a></p>')
 
 
 def register_routes(app, runtime):
@@ -314,150 +323,238 @@ updateDashboard();setInterval(updateDashboard,5000);
     async def server_list(request: Request):
         require_admin(request)
         states = {x['id']: x for x in ssh.candidates()}
-        rows = '<section><table><tr><th>Имя</th><th>Хост</th><th>Приоритет</th><th>Вес</th><th>Состояние</th><th>Действия</th></tr>'
-        for rec in await asyncio.to_thread(db.servers):
+        rows = ('<p><a class="button" href="/servers/add-key">Добавить ключ</a> '
+                '<a class="button" href="/servers/connect">Подключить сервер</a></p>')
+        rows += '<section><table><tr><th>Имя</th><th>Хост</th><th>Приоритет</th><th>Вес</th><th>Состояние</th><th>Действия</th></tr>'
+        servers = await asyncio.to_thread(db.servers)
+        for rec in servers:
             state = states.get(rec['id'], {})
             rows += f'<tr><td>{safe(rec["name"])}</td><td>{safe(rec["host"])}:{rec["port"]}</td><td>{rec["priority"]}</td><td>{rec["weight"]}</td><td class="status {safe(state.get("status", "DISABLED"))}">{safe(state.get("status", "DISABLED"))}</td>'
             rows += (f'<td><a href="/servers/{rec["id"]}/edit">Изменить / проверить</a> · '
                      f'<a href="/servers/{rec["id"]}/onboard">Настроить SSH-доступ</a> '
                      f'<form class="inline" method="post" action="/servers/{rec["id"]}/toggle">{control(request)}<button>{"Отключить" if rec["enabled"] else "Включить"}</button></form>'
                      f'<form class="inline" method="post" action="/servers/{rec["id"]}/delete">{control(request)}<button class="danger">Удалить</button></form></td></tr>')
-        rows += '</table></section><section><h2>Добавить SSH-сервер</h2><p class="muted">Ключ и known_hosts сначала разместите в защищённом SSH_DIRECTORY. Fingerprint должен быть подтверждён отдельно.</p>'
-        rows += ('<p>Если сервер ещё не принимает ключ OSGate, '
-                 'отметьте «Настроить SSH-доступ через пароль при добавлении». '
-                 'После установки публичного ключа будет выполнена обычная '
-                 'проверка SSH/TCP forwarding. Потребуется разрешённый '
-                 'парольный вход на удалённом сервере.</p>')
-        rows += f'<form method="post" action="/servers/new">{control(request)}'
-        for name, value, typ in [('name','','text'),('host','','text'),('port',22,'number'),('username','','text'),('key_file','/ssh/id_ed25519','text'),('known_hosts_file','/ssh/known_hosts','text'),('priority',100,'number'),('weight',1,'number')]:
-            rows += esc_input(name, value, typ, True)
-        rows += ('<section><h3>Подлинность SSH-сервера</h3>'
-                 '<p>Если сервер ещё не содержится в known_hosts, сначала '
-                 'получите его SHA256-отпечаток. Сверьте его с отпечатком '
-                 'на консоли сервера или через другой доверенный канал. '
-                 'Это не автоматическое доверие!</p>'
-                 '<button type="button" id="hostkey-preview">'
-                 'Показать SHA256-отпечаток</button>'
-                 '<p id="hostkey-result"></p>'
-                 '<label>Подтверждённый SHA256 fingerprint '
-                 '<input name="verified_fingerprint" type="text" '
-                 'autocomplete="off" size="58" placeholder="SHA256:..."></label>'
-                 '<label><input name="confirm_hostkey" type="checkbox" value="yes">'
-                 'Сверил fingerprint через независимый доверенный канал '
-                 'и разрешаю сохранить ключ сервера</label></section>')
-        rows += ('''<script>
-        document.getElementById('hostkey-preview').onclick=async function(){
-          const form=this.closest('form'), msg=document.getElementById('hostkey-result');
-          msg.textContent='Получение ключа (он пока НЕ доверен)...';
-          try {
-            const params=new URLSearchParams();
-            params.set('csrf',form.querySelector('[name=csrf]').value);
-            params.set('host',form.querySelector('[name=host]').value);
-            params.set('port',form.querySelector('[name=port]').value);
-            const response=await fetch('/api/ssh/hostkey-preview',{
-              method:'POST',body:params,headers:{'Content-Type':'application/x-www-form-urlencoded'}});
-            if(!response.ok){msg.textContent='Не удалось получить ключ. Проверьте host и порт.';return}
-            const data=await response.json();
-            msg.textContent='НЕПРОВЕРЕННЫЙ SHA256: '+data.fingerprint
-               +' — сверить независимо и вручную ввести в поле подтверждения.';
-          } catch(_){msg.textContent='Ошибка запроса SSH host key.'}
-        };
-        </script>''')
-        rows += ('<label><input type="checkbox" name="install_key" value="yes">'
-                 'Настроить SSH-доступ через пароль при добавлении</label>')
-        rows += ('<label>Пароль SSH (только для первоначальной настройки) '
-                 '<input type="password" name="ssh_password" autocomplete="off"></label>')
-        rows += ('<p class="muted">Пароль используется однократно и не хранится. '
-                 'Публичный ключ устанавливается только на сервер с заранее '
-                 'проверенным known_hosts.</p>')
-        rows += '<button>Добавить</button></form></section>'
-        return page(request, 'SSH-серверы', rows)
+        rows += '</table></section><section><h2>Добавленные ключи</h2>'
+        enrolled = await asyncio.to_thread(db.ssh_key_enrollments)
+        keys = {(item['host'], item['port'], item['username'], item['key_file']): item
+                for item in enrolled + servers}
+        if keys:
+            rows += '<table><tr><th>Ключ</th><th>Сервер</th><th>SSH-пользователь</th></tr>'
+            for item in keys.values():
+                rows += (f'<tr><td><code>{safe(item["key_file"])}</code></td>'
+                         f'<td>{safe(item["name"])}</td><td>{safe(item["username"])}</td></tr>')
+            rows += '</table>'
+        else:
+            rows += '<p>Ключей пока нет.</p>'
+        return page(request, 'SSH-серверы', rows + '</section>')
+
+    default_key = str(config.ssh_directory / 'id_ed25519')
+    default_known_hosts = str(config.ssh_directory / 'known_hosts')
+
+    async def key_paths():
+        sources = await asyncio.to_thread(db.ssh_key_enrollments)
+        sources += await asyncio.to_thread(db.servers)
+        paths = {item['key_file'] for item in sources}
+        paths.add(default_key)
+        available = []
+        for path in sorted(paths):
+            try:
+                credential_path(path, config.ssh_directory)
+            except EnrollmentError:
+                continue
+            available.append(path)
+        return available
+
+    async def server_add_form(request, values=None, *, enrollment=False, preview=None, password_step=False):
+        values = values or {}
+        path = '/servers/add-key' if enrollment else '/servers/connect'
+        body = f'<section><form class="stack" method="post" action="{path}">' + control(request)
+        body += '<fieldset' + (' hidden' if preview else '') + '>'
+        for name, label, default in (
+            ('name', 'Название сервера', ''), ('host', 'IP-адрес', ''),
+            ('port', 'SSH-порт', 22), ('username', 'SSH-пользователь', ''),
+        ):
+            number = 'type="number" min="1" max="65535"' if name == 'port' else 'type="text"'
+            body += (f'<label>{label} <input {number} name="{name}" '
+                     f'value="{safe(values.get(name, default))}" required></label>')
+        available = await key_paths()
+        if enrollment:
+            body += f'<p>Файл ключа <code>{safe(default_key)}</code></p>'
+            try:
+                key = credential_path(default_key, config.ssh_directory)
+                public = await asyncio.to_thread(derive_public_key, key)
+            except EnrollmentError:
+                body += '<p>Файл ключа OSGate недоступен.</p>'
+            else:
+                body += (f'<textarea id="public-key" readonly aria-label="Публичный ключ" '
+                         f'rows="2" cols="64">{safe(public)}</textarea>'
+                         '<button type="button" id="copy-public-key">Скопировать публичный ключ</button>'
+                         '<script>document.getElementById("copy-public-key").onclick=async function(){'
+                         'const key=document.getElementById("public-key");'
+                         'try {await navigator.clipboard.writeText(key.value);'
+                         'this.textContent="Публичный ключ скопирован"}'
+                         'catch (_) {key.select();document.execCommand("copy")}};</script>')
+        else:
+            body += '<label>Файл ключа <select name="key_file" required>'
+            for path in available:
+                selected = ' selected' if path == values.get('key_file', default_key) else ''
+                body += f'<option value="{safe(path)}"{selected}>{safe(path)}</option>'
+            body += '</select></label>'
+            if not available:
+                body += '<p>Нет доступных файлов SSH-ключей.</p>'
+        body += '</fieldset>'
+        if preview:
+            algorithm, fingerprint = preview
+            body += (f'<p><strong>{safe(values["name"])}</strong> · '
+                     f'{safe(values["host"])}:{safe(values["port"])} · {safe(values["username"])}</p>'
+                     f'<p>Отпечаток сервера ({safe(algorithm)}) <code>{safe(fingerprint)}</code></p>'
+                     f'<input type="hidden" name="verified_fingerprint" value="{safe(fingerprint)}">'
+                     '<label><input type="checkbox" name="confirm_hostkey" value="yes" required>'
+                     'Сверил отпечаток через доверенный канал</label>')
+        if enrollment:
+            required = ' required' if preview or password_step else ''
+            body += ('<label>SSH-пароль <input type="password" name="ssh_password" '
+                     f'autocomplete="off"{required}></label>')
+        caption = ('Подтвердить и установить ключ' if enrollment else 'Подтвердить и подключить') if preview else (
+            'Проверить сервер' if enrollment else 'Подключить сервер')
+        disabled = ' disabled' if (default_key not in available if enrollment else not available) else ''
+        return body + f'<button{disabled}>{caption}</button> <a href="/servers">Отмена</a></form></section>'
+
+    @app.get('/servers/add-key')
+    async def add_key_form(request: Request):
+        require_admin(request)
+        return page(request, 'Добавить ключ', await server_add_form(request, enrollment=True))
+
+    @app.get('/servers/connect')
+    async def connect_server_form(request: Request):
+        require_admin(request)
+        return page(request, 'Подключить сервер', await server_add_form(request, request.query_params))
 
     @app.post('/api/ssh/hostkey-preview')
     async def hostkey_preview_api(request: Request):
         require_admin(request)
         data = await form_data(request)
         check_csrf(request, data)
+        attempt = SetupAttempt(db, 'Просмотр отпечатка', data)
         try:
-            host = data.get('host', '')
-            port = int(data.get('port', '22'))
-            _, fingerprint = await preview_host_key(
-                host, port, config.ssh_connect_timeout)
-        except (ValueError, HostKeyError) as exc:
-            raise HTTPException(400, 'Не удалось получить SSH host key') from exc
-        return JSONResponse({'fingerprint': fingerprint},
+            async with attempt.stage('Ключ хоста'):
+                host = data.get('host', '').strip()
+                try:
+                    port = int(data.get('port', '22'))
+                except ValueError as exc:
+                    raise HostKeyError('Некорректный SSH-порт.') from exc
+                key, fingerprint = await preview_host_key(host, port, config.ssh_connect_timeout)
+        except HostKeyError as exc:
+            raise HTTPException(400, f'{attempt.error} Попытка: {attempt.id}') from exc
+        return JSONResponse({'fingerprint': fingerprint, 'algorithm': key.get_algorithm()},
                             headers={'Cache-Control': 'no-store'})
 
+    @app.post('/servers/add-key')
+    @app.post('/servers/connect')
     @app.post('/servers/new')
     async def new_server(request: Request):
         require_admin(request)
         data = await form_data(request)
         check_csrf(request, data)
+        legacy = request.url.path == '/servers/new'
+        enrollment = request.url.path == '/servers/add-key'
+        title = 'Добавить ключ' if enrollment else 'Подключить сервер'
         staged = None
         persisted = False
+        trusted = None
+        attempt = SetupAttempt(db, 'Добавление ключа' if enrollment else 'Подключение сервера', data)
         try:
-            record = dict(name=data['name'].strip()[:120], host=data['host'].strip()[:255],
-                          port=int(data['port']), username=data['username'].strip()[:120],
-                          key_file=data['key_file'], known_hosts_file=data['known_hosts_file'],
-                          priority=int(data.get('priority', 100)), weight=int(data.get('weight', 1)))
-            if not (record['name'] and record['host'] and record['username'] and
-                    1 <= record['port'] <= 65535 and 1 <= record['weight'] <= 1000):
-                raise ValueError('Invalid fields')
-            # One-time trust is accepted ONLY when fingerprint was checked
-            # against an independent trusted source and entered explicitly.
-            if data.get('confirm_hostkey') == 'yes':
-                staged = await verify_and_stage(
-                    record['host'], record['port'],
-                    data.get('verified_fingerprint', ''), config)
+            async with attempt.stage('Параметры'):
+                record = dict(name=data['name'].strip()[:120], host=data['host'].strip()[:255],
+                              port=int(data['port']), username=data['username'].strip()[:120],
+                              key_file=default_key if enrollment else data['key_file'],
+                              known_hosts_file=data['known_hosts_file'] if legacy else default_known_hosts,
+                              priority=int(data.get('priority', 100)) if legacy else 100,
+                              weight=int(data.get('weight', 1)) if legacy else 1)
+                if not (record['name'] and record['host'] and record['username'] and
+                        1 <= record['port'] <= 65535 and 1 <= record['weight'] <= 1000):
+                    raise ValueError('Invalid fields')
+                if not legacy and record['key_file'] not in await key_paths():
+                    raise EnrollmentError('Выберите доступный файл SSH-ключа.')
+            await attempt.check_network(record, config)
+            if not legacy:
+                sources = await asyncio.to_thread(db.servers)
+                sources += await asyncio.to_thread(db.ssh_key_enrollments)
+                trusted = next((item['known_hosts_file'] for item in sources
+                                if (item['host'], item['port']) == (record['host'], record['port'])), None)
+                if trusted:
+                    record['known_hosts_file'] = trusted
+                elif data.get('confirm_hostkey') != 'yes':
+                    async with attempt.stage('Ключ хоста'):
+                        key, fingerprint = await preview_host_key(
+                            record['host'], record['port'], config.ssh_connect_timeout)
+                    return page(request, title, await server_add_form(
+                        request, data, enrollment=enrollment,
+                        preview=(key.get_algorithm(), fingerprint)))
+            if data.get('confirm_hostkey') == 'yes' and not trusted:
+                async with attempt.stage('Ключ хоста'):
+                    staged = await verify_and_stage(
+                        record['host'], record['port'],
+                        data.get('verified_fingerprint', '').strip(), config)
                 record['known_hosts_file'] = str(staged)
-            elif data.get('verified_fingerprint'):
-                raise HTTPException(400, 'Требуется подтверждение SSH host key.')
-            # Optional one-time enrollment precedes normal SSH/TCP forwarding
-            # verification and never persists the supplied SSH password.
-            if data.get('install_key') == 'yes':
-                from .ssh_onboarding import enroll_public_key
+            elif legacy and data.get('verified_fingerprint'):
+                async with attempt.stage('Ключ хоста'):
+                    raise HostKeyError('Подтвердите независимую проверку отпечатка.')
+            if enrollment and not data.get('ssh_password'):
+                return page(request, title, await server_add_form(
+                    request, data, enrollment=True, password_step=True),
+                    'Введите SSH-пароль.')
+            if enrollment or (legacy and data.get('install_key') == 'yes'):
                 key = (request.session['admin'], 'new')
-                attempts = app.state.ssh_enrollment_attempts
-                recent = attempts.setdefault(key, [])
+                recent = app.state.ssh_enrollment_attempts.setdefault(key, [])
                 now = asyncio.get_running_loop().time()
                 recent[:] = [t for t in recent if now - t < 900]
                 if len(recent) >= 5:
                     raise HTTPException(429, 'Слишком много попыток SSH. Повторите позже.')
                 recent.append(now)
-                await enroll_public_key(record, config, data.get('ssh_password', ''))
-            conn = await asyncio.wait_for(connect_ssh(record, config), timeout=config.ssh_connect_timeout + 2)
-            try:
-                reader, writer = await asyncio.wait_for(
-                    conn.open_connection(config.health_test_host, config.health_test_port),
-                    timeout=config.health_check_timeout)
-                writer.close()
-            finally:
-                conn.close()
-                await conn.wait_closed()
-            with db.session() as s:
-                s.add(SSHServer(**record))
-            persisted = True  # After commit, the trusted hostkey path must remain valid.
-            await asyncio.to_thread(db.audit, request.session['admin'], 'server_add', record['name'])
-            await ssh.refresh()
-        except HTTPException:
-            if staged is not None and not persisted:
-                staged.unlink(missing_ok=True)
-            raise
-        except Exception as exc:
-            if staged is not None and not persisted:
-                staged.unlink(missing_ok=True)
-            from .ssh_onboarding import EnrollmentError
-            if isinstance(exc, EnrollmentError):
-                reason = safe(str(exc))
+                from .ssh_onboarding import enroll_public_key
+
+                async with attempt.stage('Установка ключа пользователя'):
+                    await enroll_public_key(record, config, data.get('ssh_password', ''))
+            if enrollment:
+                async with attempt.stage('Вход по ключу'):
+                    conn = await asyncio.wait_for(
+                        connect_ssh(record, config), timeout=config.ssh_connect_timeout + 2)
+                    conn.close()
+                    await conn.wait_closed()
             else:
-                reason = safe(type(exc).__name__)
-            return page(request, 'Ошибка добавления сервера',
-                        '<p>Конфигурация не сохранена.</p>'
-                        '<p>При HostKeyNotVerifiable используйте кнопку '
-                        '«Показать SHA256-отпечаток» и подтвердите его '
-                        'после независимой проверки.</p>'
-                        '<a href="/servers">Назад</a>',
-                        reason)
+                from .web_v1 import probe_ssh
+
+                await probe_ssh(record, config, attempt, connector=connect_ssh)
+            async with attempt.stage('Сохранение настроек'):
+                with db.session() as session:
+                    if enrollment:
+                        values = {column.name: record[column.name]
+                                  for column in SSHKeyEnrollment.__table__.columns}
+                        statement = insert(SSHKeyEnrollment).values(**values)
+                        session.execute(statement.on_conflict_do_update(
+                            index_elements=['host', 'port', 'username', 'key_file'],
+                            set_={'name': record['name'], 'known_hosts_file': record['known_hosts_file']}))
+                    else:
+                        session.add(SSHServer(**record))
+                persisted = True
+        except HTTPException:
+            raise
+        except Exception:
+            return page(request, title, setup_error(attempt) + await server_add_form(
+                request, data, enrollment=enrollment), attempt.error)
+        finally:
+            if staged is not None and not persisted:
+                staged.unlink(missing_ok=True)
+        if enrollment:
+            await asyncio.to_thread(db.audit, request.session['admin'], 'ssh_key_enrolled', record['name'])
+            params = urlencode({name: record[name] for name in ('name', 'host', 'port', 'username', 'key_file')})
+            return page(request, 'Ключ добавлен',
+                        f'<p>Вход по ключу проверен.</p><a class="button" '
+                        f'href="/servers/connect?{safe(params)}">Подключить сервер</a> '
+                        '<a href="/servers">К списку серверов</a>')
+        await asyncio.to_thread(db.audit, request.session['admin'], 'server_add', record['name'])
+        await ssh.refresh()
         return return_to('/servers')
 
     @app.post('/servers/{server_id}/toggle')
@@ -636,12 +733,47 @@ updateDashboard();setInterval(updateDashboard,5000);
     @app.get('/logs')
     async def logs(request: Request):
         require_admin(request)
+        params = request.query_params
+        attempt_id = params.get('attempt', '')
+        server = ' '.join(params.get('server', '').split())[:120]
+        level = params.get('level', '')
+        period = params.get('period', '')
+        if attempt_id and not re.fullmatch(r'[a-f0-9]{32}', attempt_id):
+            raise HTTPException(400, 'Некорректный идентификатор попытки.')
+        query = select(Event)
+        if attempt_id:
+            query = query.where(Event.message.startswith(f'[{attempt_id}] '))
+        if server:
+            query = query.where(Event.category.in_(('ssh_setup_info', 'ssh_setup_error')),
+                                Event.message.endswith(f' · Сервер: {server}', autoescape=True))
+        if level in ('info', 'error'):
+            query = query.where(Event.category == f'ssh_setup_{level}')
+        if period in ('1', '7', '30'):
+            query = query.where(Event.when >= datetime.now(timezone.utc) - timedelta(days=int(period)))
         with db.session() as s:
-            recent = list(s.scalars(select(Event).order_by(desc(Event.id)).limit(100)))
-            audits = list(s.scalars(select(Audit).order_by(desc(Audit.id)).limit(50)))
-        body = '<section><h2>События SSH / система</h2><table><tr><th>Время UTC</th><th>Тип</th><th>Событие</th></tr>'
+            recent = list(s.scalars(query.order_by(desc(Event.id)).limit(100)))
+            audits = [] if attempt_id or server or level or period else list(
+                s.scalars(select(Audit).order_by(desc(Audit.id)).limit(50)))
+        body = ('<section><h2>События SSH / система</h2><form method="get" action="/logs">'
+                f'<label>Сервер (имя в журнале настройки) <input name="server" maxlength="120" value="{safe(server)}"></label>'
+                f'<label>Попытка <input name="attempt" maxlength="32" value="{safe(attempt_id)}"></label>')
+        for name, title, value, options in (
+            ('level', 'Уровень (настройка SSH)', level, (('info', 'INFO'), ('error', 'ERROR'))),
+            ('period', 'Период', period, (('1', 'Сутки'), ('7', 'Неделя'), ('30', '30 дней'))),
+        ):
+            body += f'<label>{title} <select name="{name}"><option value="">Все</option>'
+            for code, label in options:
+                selected = ' selected' if value == code else ''
+                body += f'<option value="{code}"{selected}>{label}</option>'
+            body += '</select></label>'
+        body += '<button>Фильтровать</button> <a href="/logs">Сбросить</a></form>'
+        if not recent:
+            body += '<p>Событий по заданным условиям нет.</p>'
+        body += '<table><tr><th>Время UTC</th><th>Тип</th><th>Событие</th></tr>'
         for x in recent:
-            body += f'<tr><td>{safe(x.when)}</td><td>{safe(x.category)}</td><td>{safe(x.message)}</td></tr>'
+            level_label = {'ssh_setup_info': 'SSH · INFO', 'ssh_setup_error': 'SSH · ERROR'}.get(
+                x.category, x.category)
+            body += f'<tr><td>{safe(x.when)}</td><td>{safe(level_label)}</td><td>{safe(x.message)}</td></tr>'
         body += '</table></section><section><h2>Аудит администратора</h2><table>'
         for x in audits:
             body += f'<tr><td>{safe(x.when)}</td><td>{safe(x.actor)}</td><td>{safe(x.action)}</td><td>{safe(x.detail)}</td></tr>'

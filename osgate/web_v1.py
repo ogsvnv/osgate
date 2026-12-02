@@ -1,5 +1,7 @@
 """Authenticated administrative controls for SSH routes and SOCKS5 users."""
 import asyncio
+
+import asyncssh
 import csv
 import io
 import secrets
@@ -11,9 +13,10 @@ from sqlalchemy import select
 
 from .database import Admin, Client, SSHServer, Event, hasher
 from .ssh import connect_ssh
-from .hostkey_trust import HostKeyError, preview_host_key, verify_and_stage
-from .ssh_onboarding import EnrollmentError, enroll_public_key
-from .web import check_csrf, control, esc_input, form_data, page, require_admin, return_to, safe
+from .hostkey_trust import HostKeyError, known_host_fingerprints, preview_host_key, verify_and_stage
+from .ssh_setup import SetupAttempt
+from .ssh_onboarding import enroll_public_key
+from .web import check_csrf, control, esc_input, form_data, page, require_admin, return_to, safe, setup_error
 
 
 def parse_server_form(data):
@@ -35,16 +38,39 @@ def parse_server_form(data):
         raise HTTPException(400, 'Invalid SSH server settings') from exc
 
 
-async def probe_ssh(record, settings):
-    conn = await asyncio.wait_for(connect_ssh(record, settings), timeout=settings.ssh_connect_timeout + 2)
+async def probe_ssh(record, settings, attempt, *, connector=None):
+    if connector is None:
+        connector = connect_ssh
+    async with attempt.stage('SSH: ключ хоста и аутентификация'):
+        try:
+            conn = await asyncio.wait_for(
+                connector(record, settings), timeout=settings.ssh_connect_timeout + 2)
+        except asyncssh.HostKeyNotVerifiable:
+            fingerprints = await asyncio.to_thread(known_host_fingerprints, record, settings)
+            if fingerprints:
+                raise HostKeyError(
+                    'Ключ хоста не прошёл проверку по сохранённому отпечатку. '
+                    'Откройте проверку ключа хоста.') from None
+            raise HostKeyError(
+                'Ключ хоста неизвестен. Получите SHA256-отпечаток и подтвердите его '
+                'после независимой сверки.') from None
     try:
-        _, writer = await asyncio.wait_for(
-            conn.open_connection(settings.health_test_host, settings.health_test_port),
-            timeout=settings.health_check_timeout)
-        writer.close()
+        async with attempt.stage('Туннель'):
+            _, writer = await asyncio.wait_for(
+                conn.open_connection(settings.health_test_host, settings.health_test_port),
+                timeout=settings.health_check_timeout)
+            writer.close()
     finally:
         conn.close()
         await conn.wait_closed()
+
+
+def server_edit_fields(request, server_id, values):
+    body = f'<section><form method="post" action="/servers/{server_id}/edit">' + control(request)
+    for key, value in values.items():
+        body += esc_input(key, value, 'number' if key in ('port', 'priority', 'weight') else 'text', True)
+    return (body + '<p>Перед сохранением проверяется SSH и TCP forwarding.</p>'
+            '<button>Проверить и сохранить</button></form></section>')
 
 
 def register_v1_routes(app, runtime):
@@ -60,10 +86,7 @@ def register_v1_routes(app, runtime):
             values = {name: getattr(server, name) for name in (
                 'name', 'host', 'username', 'port', 'priority', 'weight',
                 'key_file', 'known_hosts_file')}
-        body = '<section><form method="post" action="/servers/%d/edit">' % server_id + control(request)
-        for key, value in values.items():
-            body += esc_input(key, value, 'number' if key in ('port', 'priority', 'weight') else 'text', True)
-        body += '<p>Перед сохранением проверяется SSH и TCP forwarding.</p><button>Проверить и сохранить</button></form></section>'
+        body = server_edit_fields(request, server_id, values)
         body += '<section>'
         for action, title in (('check', 'Проверить подключение'),
                               ('reconnect', 'Переподключить'),
@@ -86,7 +109,7 @@ def register_v1_routes(app, runtime):
             record = {k: getattr(item, k) for k in (
                 'name', 'host', 'port', 'username', 'known_hosts_file')}
         try:
-            _, fingerprint = await preview_host_key(
+            key, fingerprint = await preview_host_key(
                 record['host'], record['port'], cfg.ssh_connect_timeout)
         except HostKeyError as exc:
             return page(request, 'SSH host key: проверка недоступна',
@@ -98,7 +121,11 @@ def register_v1_routes(app, runtime):
                 'что он показан на этой странице.</p>')
         body += (f'<p>Сервер: <b>{safe(record["name"])}</b>, '
                  f'{safe(record["host"])}:{record["port"]}</p>')
-        body += '<p>SHA256 fingerprint: <code>' + safe(fingerprint) + '</code></p>'
+        previous = await asyncio.to_thread(known_host_fingerprints, record, cfg)
+        body += f'<p>Полученный ключ ({safe(key.get_algorithm())}): <code>{safe(fingerprint)}</code></p>'
+        if previous:
+            body += '<p>Сохранённые отпечатки: ' + ', '.join(
+                f'<code>{safe(item)}</code>' for item in previous) + '</p>'
         body += ('<p>После независимой проверки введите ТОЧНО такой же '
                  'отпечаток для разрешения подключения.</p>')
         body += f'<form method="post" action="/servers/{server_id}/hostkey">'
@@ -109,6 +136,9 @@ def register_v1_routes(app, runtime):
         body += ('<label><input type="checkbox" name="confirmed" value="yes" '
                  'required>Сверил отпечаток через доверенный канал и '
                  'разрешаю доверять этому SSH-серверу</label>')
+        if previous and fingerprint not in previous:
+            body += ('<label><input type="checkbox" name="confirm_replacement" '
+                     'value="yes" required>Разрешаю заменить сохранённый ключ хоста</label>')
         body += '<button>Принять ключ и проверить подключение</button></form></section>'
         return page(request, 'Проверка ключа SSH-сервера', body)
 
@@ -125,20 +155,26 @@ def register_v1_routes(app, runtime):
                 raise HTTPException(404)
             record = {k: getattr(item, k) for k in (
                 'host', 'port', 'name', 'username', 'key_file', 'known_hosts_file')}
+        attempt = SetupAttempt(db, 'Подтверждение ключа хоста', record)
+        fingerprint = data.get('verified_fingerprint', '').strip()
+        previous_file = record['known_hosts_file']
         try:
-            trust = await verify_and_stage(
-                record['host'], record['port'],
-                data.get('verified_fingerprint', ''), cfg)
-        except HostKeyError as exc:
+            async with attempt.stage('Ключ хоста'):
+                previous = await asyncio.to_thread(known_host_fingerprints, record, cfg)
+                if previous and fingerprint not in previous and data.get('confirm_replacement') != 'yes':
+                    raise HostKeyError('Подтвердите замену сохранённого ключа хоста.')
+                trust = await verify_and_stage(record['host'], record['port'], fingerprint, cfg)
+        except HostKeyError:
             return page(request, 'SSH host key не принят',
-                        '<section><p>' + safe(exc) +
-                        '</p><a href="/servers">Назад</a></section>')
+                        setup_error(attempt) +
+                        f'<a href="/servers/{server_id}/hostkey">Повторить</a>', attempt.error)
         try:
             record['known_hosts_file'] = str(trust)
             with db.session() as session:
                 item = session.get(SSHServer, server_id)
                 if (item is None or item.host != record['host']
-                        or item.port != record['port']):
+                        or item.port != record['port']
+                        or item.known_hosts_file != previous_file):
                     raise HTTPException(409, 'Настройки сервера изменились. Повторите проверку.')
                 item.known_hosts_file = str(trust)
         except Exception:
@@ -148,14 +184,14 @@ def register_v1_routes(app, runtime):
                                 'ssh_hostkey_approved', str(server_id))
         await ssh.refresh()
         try:
-            await probe_ssh(record, cfg)
-        except Exception as exc:
+            await probe_ssh(record, cfg, attempt)
+        except Exception:
             # The host key is trusted, but authentication or TCP forwarding
             # may still fail independently. Do not roll back independent trust.
             return page(request, 'Ключ SSH-сервера подтверждён',
                         '<section><p>Host key сохранён, но SSH или TCP '
-                        'forwarding ещё не работают: ' + safe(type(exc).__name__) +
-                        '.</p><p>Проверьте авторизацию SSH-пользователя.</p>'
+                        'forwarding ещё не работают.</p>' + setup_error(attempt) +
+                        f'<p>{safe(attempt.error)}</p>'
                         f'<a href="/servers/{server_id}/onboard">'
                         'Установить публичный ключ пользователя</a></section>')
         return page(request, 'Ключ SSH-сервера подтверждён',
@@ -214,21 +250,15 @@ def register_v1_routes(app, runtime):
             record = {name: getattr(item, name) for name in (
                 'name', 'host', 'port', 'username', 'key_file', 'known_hosts_file')}
         recent.append(now)
+        attempt = SetupAttempt(db, 'Настройка доступа', record)
         try:
-            await enroll_public_key(record, cfg, data.get('ssh_password', ''))
-            await probe_ssh(record, cfg)
-        except EnrollmentError as exc:
-            # Only a controlled, generic message. Never echo password or SSH
-            # exception details, which can contain sensitive connection metadata.
-            return page(request, 'Не удалось настроить SSH',
-                        f'<section><p>{safe(exc)}</p>'
-                        f'<a href="/servers/{server_id}/onboard">Повторить</a></section>')
+            async with attempt.stage('Установка ключа пользователя'):
+                await enroll_public_key(record, cfg, data.get('ssh_password', ''))
+            await probe_ssh(record, cfg, attempt)
         except Exception:
-            return page(request, 'Ключ установлен, проверка не прошла',
-                        '<section><p>Публичный ключ добавлен, но проверка SSH/TCP '
-                        'forwarding не пройдена. Проверьте AllowTcpForwarding '
-                        'и доступность HEALTH_TEST_HOST:PORT.</p>'
-                        f'<a href="/servers/{server_id}/edit">Настройки сервера</a></section>')
+            return page(request, 'Не удалось настроить SSH',
+                        setup_error(attempt) +
+                        f'<a href="/servers/{server_id}/onboard">Повторить</a>', attempt.error)
         recent.clear()
         await ssh.refresh()
         await asyncio.to_thread(db.audit, actor, 'server_ssh_key_enrolled', str(server_id))
@@ -241,25 +271,36 @@ def register_v1_routes(app, runtime):
         require_admin(request)
         data = await form_data(request)
         check_csrf(request, data)
-        fields = parse_server_form(data)
-        with db.session() as session:
-            if not session.get(SSHServer, server_id):
-                raise HTTPException(404)
         try:
-            await probe_ssh(fields, cfg)
-        except Exception as exc:
-            return page(request, 'Проверка не пройдена',
-                        '<section>Изменения не сохранены. '
-                        f'<a href="/servers/{server_id}/onboard">'
-                        'Настроить SSH-доступ (установить ключ)</a> · '
-                        '<a href="/servers">Назад</a></section>',
-                        type(exc).__name__)
+            fields = parse_server_form(data)
+        except HTTPException as exc:
+            values = {name: data.get(name, '') for name in (
+                'name', 'host', 'username', 'port', 'priority', 'weight',
+                'key_file', 'known_hosts_file')}
+            return page(request, 'Проверьте параметры SSH',
+                        server_edit_fields(request, server_id, values), exc.detail)
         with db.session() as session:
             item = session.get(SSHServer, server_id)
             if not item:
                 raise HTTPException(404)
-            for key, value in fields.items():
-                setattr(item, key, value)
+            original = {key: getattr(item, key) for key in fields}
+        attempt = SetupAttempt(db, 'Редактирование', fields)
+        try:
+            await attempt.check_network(fields, cfg)
+            await probe_ssh(fields, cfg, attempt)
+        except Exception:
+            return page(request, 'Проверка не пройдена',
+                        setup_error(attempt) + server_edit_fields(request, server_id, fields),
+                        attempt.error)
+        async with attempt.stage('Сохранение настроек'):
+            with db.session() as session:
+                item = session.get(SSHServer, server_id)
+                if not item:
+                    raise HTTPException(404)
+                if any(getattr(item, key) != value for key, value in original.items()):
+                    raise HTTPException(409, 'Настройки изменились. Откройте форму заново.')
+                for key, value in fields.items():
+                    setattr(item, key, value)
         await ssh.refresh()
         await asyncio.to_thread(db.audit, request.session['admin'], 'server_edit', str(server_id))
         return return_to('/servers')
@@ -271,15 +312,16 @@ def register_v1_routes(app, runtime):
         matches = [x for x in db.servers() if x['id'] == server_id]
         if not matches:
             raise HTTPException(404)
+        attempt = SetupAttempt(db, 'Проверка подключения', matches[0])
         try:
-            await probe_ssh(matches[0], cfg)
-        except Exception as exc:
+            await attempt.check_network(matches[0], cfg)
+            await probe_ssh(matches[0], cfg, attempt)
+        except Exception:
             return page(request, 'SSH-диагностика',
-                        '<p>Проверка SSH/TCP forwarding не пройдена.</p>'
-                        f'<a href="/servers/{server_id}/onboard">'
-                        'Настроить SSH-доступ (установить ключ)</a>',
-                        type(exc).__name__)
-        return page(request, 'SSH-диагностика', '<p>SSH и TCP forwarding: OK</p>')
+                        setup_error(attempt) + f'<a href="/servers/{server_id}/edit">Настройки</a>',
+                        attempt.error)
+        return page(request, 'SSH-диагностика',
+                    '<p>SSH и TCP forwarding: OK</p>' + setup_error(attempt))
 
     @app.post('/servers/{server_id}/reconnect')
     async def reconnect_server(request: Request, server_id: int):
@@ -291,7 +333,10 @@ def register_v1_routes(app, runtime):
                 raise HTTPException(404)
             if not server.enabled:
                 raise HTTPException(400, 'Server disabled')
-        await ssh.reconnect(server_id)
+            record = {'name': server.name}
+        attempt = SetupAttempt(db, 'Переподключение', record)
+        async with attempt.stage('Запрос переподключения'):
+            await ssh.reconnect(server_id)
         await asyncio.to_thread(db.audit, request.session['admin'], 'server_reconnect', str(server_id))
         return return_to('/servers')
 
