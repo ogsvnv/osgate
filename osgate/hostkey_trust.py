@@ -93,3 +93,17 @@ async def verify_and_stage(host: str, port: int, fingerprint: str, settings):
     return await asyncio.to_thread(
         store_host_key, key, host, port, settings.ssh_hostkeys_directory,
     )
+
+
+def known_host_fingerprints(record, settings):
+    """Read pinned public host keys from a configured credential directory."""
+    from .ssh_onboarding import EnrollmentError, credential_path
+
+    try:
+        path = credential_path(record['known_hosts_file'], settings.ssh_directory,
+                               settings.ssh_hostkeys_directory)
+        host = record['host']
+        keys, *_ = asyncssh.match_known_hosts(str(path), host, '', record['port'])
+    except (EnrollmentError, OSError, ValueError, asyncssh.Error):
+        return ()
+    return tuple(sorted({key.get_fingerprint('sha256') for key in keys}))

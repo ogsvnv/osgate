@@ -72,13 +72,16 @@ async def test_server_edit_validation_precedes_save(setup, monkeypatch):
             with db.session() as s:
                 s.add(SSHServer(name='original', host='old.example', username='user', port=22,
                                 key_file='/ssh/key', known_hosts_file='/ssh/known_hosts'))
-            async def fail(*args):
-                raise OSError('unreachable')
-            monkeypatch.setattr('osgate.web_v1.probe_ssh', fail)
+            async def fail(self, record, settings):
+                async with self.stage('TCP'):
+                    raise ConnectionRefusedError
+            monkeypatch.setattr('osgate.ssh_setup.SetupAttempt.check_network', fail)
             result = await h.post('/servers/1/edit', data={'csrf': token,'name':'renamed',
                 'host':'new.example', 'username':'user','port':'2222','priority':'1','weight':'1',
                 'key_file':'/ssh/key','known_hosts_file':'/ssh/known_hosts'})
             assert result.status_code == 200
+            assert 'TCP: сервер отклонил соединение' in result.text
+            assert 'value="new.example"' in result.text
             with db.session() as s:
                 assert s.get(SSHServer,1).name == 'original'
                 assert s.get(SSHServer,1).host == 'old.example'

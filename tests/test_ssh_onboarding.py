@@ -125,7 +125,7 @@ async def test_web_onboarding_requires_admin_csrf_and_confirmation(setup, monkey
     calls = []
     async def fake_enroll(record, settings, password):
         calls.append((record["id"] if "id" in record else record["host"], password))
-    async def fake_probe(record, settings):
+    async def fake_probe(record, settings, attempt):
         calls.append(("probe", record["host"]))
     monkeypatch.setattr("osgate.web_v1.enroll_public_key", fake_enroll)
     monkeypatch.setattr("osgate.web_v1.probe_ssh", fake_probe)
@@ -215,6 +215,12 @@ async def test_new_server_can_enroll_key_before_initial_ssh_probe(setup, monkeyp
         return FakeConn()
     monkeypatch.setattr("osgate.ssh_onboarding.enroll_public_key", fake_enroll)
     monkeypatch.setattr("osgate.web.connect_ssh", fake_connect)
+    async def network_ok(self, record, settings):
+        pass
+    monkeypatch.setattr('osgate.ssh_setup.SetupAttempt.check_network', network_ok)
+    async def network_ok(self, record, settings):
+        pass
+    monkeypatch.setattr('osgate.ssh_setup.SetupAttempt.check_network', network_ok)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(
                 app=app, client=("127.0.0.1", 49146)),
