@@ -186,7 +186,7 @@ async def test_add_new_server_with_explicit_verified_hostkey(setup,monkeypatch):
                                           'password':'secret-admin-password'})
             page=await http.get('/servers')
             token=re.search(r'name="csrf" value="([^"]+)"',page.text).group(1)
-            assert 'Показать SHA256-отпечаток' in page.text
+            assert 'Подключить сервер' in page.text
             got=await http.post('/api/ssh/hostkey-preview',data={
                 'csrf':token,'host':'gamma.example','port':'22'})
             assert got.json()['fingerprint']==current.get_fingerprint()

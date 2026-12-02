@@ -57,6 +57,16 @@ class SSHServer(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class SSHKeyEnrollment(Base):
+    __tablename__ = 'ssh_key_enrollments'
+    host: Mapped[str] = mapped_column(String(255), primary_key=True)
+    port: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(120), primary_key=True)
+    key_file: Mapped[str] = mapped_column(String(255), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    known_hosts_file: Mapped[str] = mapped_column(String(255))
+
+
 class Routing(Base):
     __tablename__ = 'routing_settings'
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -188,6 +198,15 @@ class Database:
                          known_hosts_file=x.known_hosts_file, priority=x.priority,
                          weight=x.weight, enabled=x.enabled)
                     for x in db.scalars(select(SSHServer).order_by(SSHServer.priority, SSHServer.id))]
+
+    def ssh_key_enrollments(self):
+        with self.session() as session:
+            return [
+                {field: getattr(item, field) for field in (
+                    'host', 'port', 'username', 'key_file', 'name', 'known_hosts_file')}
+                for item in session.scalars(
+                    select(SSHKeyEnrollment).order_by(SSHKeyEnrollment.name))
+            ]
 
     def routing(self):
         with self.session() as s:
