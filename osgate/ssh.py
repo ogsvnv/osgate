@@ -1,7 +1,10 @@
 """Long-lived SSH transports, health checks and bounded reconnect."""
 import asyncio
 import logging
+import math
+import os
 import random
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,26 +12,86 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 
+def ssh_connection_timeout(settings) -> float:
+    """Return the longest connection timeout needed by the enabled paths."""
+    timeout = settings.ssh_connect_timeout
+    if not getattr(settings, 'ssh_banner_proxy_enabled', True):
+        return timeout
+    try:
+        proxy_timeout = float(os.environ.get('SWEB_TIMEOUT', '60'))
+        if not math.isfinite(proxy_timeout) or proxy_timeout <= 0:
+            raise ValueError
+    except ValueError:
+        proxy_timeout = 60.0
+    # The helper has separate socket-connect and banner-wait deadlines.
+    return max(timeout, timeout + 2 * proxy_timeout)
+
+
+@dataclass
+class SSHConnection:
+    """AsyncSSH transport plus the connection path used to establish it."""
+
+    transport: object
+    used_banner_proxy: bool = False
+
+    def __getattr__(self, name):
+        return getattr(self.transport, name)
+
+
 async def connect_ssh(record: dict, settings):
-    """Import at use-time to keep pure protocol tests independent of SSH library."""
+    """Connect directly first, then retry via a banner-aware stdio proxy."""
     import asyncssh
+
     ssh_dir = settings.ssh_directory.resolve()
     hostkey_dir = settings.ssh_hostkeys_directory.resolve()
+
     def validate_path(raw, allowed):
         path = Path(raw).resolve(strict=True)
         if not any(path.is_relative_to(root) for root in allowed) or not path.is_file():
             raise ValueError('SSH credential path outside allowed directories')
         return str(path)
+
     key = validate_path(record['key_file'], (ssh_dir,))
     known_hosts = validate_path(record['known_hosts_file'], (ssh_dir, hostkey_dir))
-    # AsyncSSH validates the server's public key against known_hosts, no TOFU bypass.
-    return await asyncssh.connect(
-        record['host'], port=record['port'], username=record['username'],
-        client_keys=[key], known_hosts=known_hosts,
-        connect_timeout=settings.ssh_connect_timeout,
-        keepalive_interval=settings.ssh_keepalive_interval,
-        keepalive_count_max=settings.ssh_keepalive_count_max,
-        agent_path=None)
+    options = {
+        'username': record['username'],
+        'client_keys': [key],
+        'known_hosts': known_hosts,
+        'connect_timeout': settings.ssh_connect_timeout,
+        'keepalive_interval': settings.ssh_keepalive_interval,
+        'keepalive_count_max': settings.ssh_keepalive_count_max,
+        'agent_path': None,
+    }
+
+    # Host identity, credentials and key-import errors cannot be fixed by a
+    # different transport path. Never retry them or weaken host-key checking.
+    try:
+        connection = await asyncssh.connect(
+            record['host'], port=record['port'], **options)
+    except (asyncssh.HostKeyNotVerifiable, asyncssh.PermissionDenied,
+            asyncssh.KeyImportError):
+        raise
+    except (OSError, asyncio.TimeoutError, asyncssh.Error) as exc:
+        if not getattr(settings, 'ssh_banner_proxy_enabled', True):
+            raise
+        log.warning(
+            'SSH %s direct connection failed (%s); retrying via banner proxy',
+            record.get('name') or record['host'], type(exc).__name__,
+        )
+        proxy_options = {
+            **options,
+            'connect_timeout': ssh_connection_timeout(settings),
+        }
+        proxy_command = [
+            sys.executable, '-m', 'osgate.ssh_banner_proxy',
+            record['host'], str(record['port']),
+        ]
+        connection = await asyncssh.connect(
+            record['host'], port=record['port'],
+            proxy_command=proxy_command, **proxy_options)
+        return SSHConnection(connection, used_banner_proxy=True)
+
+    return SSHConnection(connection)
 
 
 @dataclass
@@ -45,6 +108,7 @@ class State:
     task: asyncio.Task | None = None
     changed_at: float = 0
     verified: bool = False
+    used_banner_proxy: bool = False
 
     def ready(self) -> bool:
         return self.verified and self.status in ('ONLINE', 'DEGRADED') and self.connection is not None and not self.connection.is_closed()
@@ -133,6 +197,8 @@ class SSHManager:
                     state.reconnect_count += 1
                     conn = await self.connector(state.record, self.settings)
                     state.connection = conn
+                    state.used_banner_proxy = bool(
+                        getattr(conn, 'used_banner_proxy', False))
                     state.status = 'CONNECTING'
                     state.verified = False
                     state.failures = 0
@@ -191,6 +257,7 @@ class SSHManager:
                 finally:
                     state.connection = None
                     state.verified = False
+                    state.used_banner_proxy = False
                     state.status = 'OFFLINE'
                     if conn:
                         conn.close()
@@ -209,7 +276,8 @@ class SSHManager:
     def candidates(self):
         return [dict(**s.record, status=s.status, ready=s.ready(),
                      active_channels=s.active_channels, latency_ms=s.latency_ms,
-                     last_error=s.last_error, reconnect_count=s.reconnect_count)
+                     last_error=s.last_error, reconnect_count=s.reconnect_count,
+                     used_banner_proxy=s.used_banner_proxy)
                 for s in self.states.values()]
 
     async def open_channel(self, server_id: int, destination: str, port: int):

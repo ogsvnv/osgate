@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     socks_connect_timeout: float = Field(default=15.0, gt=0, le=300)
     socks_idle_timeout: float = Field(default=600.0, gt=0)
     ssh_connect_timeout: float = Field(default=10, gt=0)
+    ssh_banner_proxy_enabled: bool = True
     ssh_keepalive_interval: float = Field(default=15, gt=0)
     ssh_keepalive_count_max: int = Field(default=3, ge=1)
     ssh_reconnect_initial_delay: float = Field(default=2, gt=0)

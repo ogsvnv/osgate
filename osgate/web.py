@@ -15,7 +15,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from .database import Admin, Client, SSHServer, Routing, Event, Audit, SSHKeyEnrollment, hasher
 from .routing import MODES
-from .ssh import connect_ssh
+from .ssh import connect_ssh, ssh_connection_timeout
 from .dashboard_charts import DASHBOARD_CHARTS_HTML, DASHBOARD_CHARTS_CSS, DASHBOARD_CHARTS_JS
 from .traffic_format import human_bytes, human_uptime
 from .ssh_setup import SetupAttempt
@@ -233,6 +233,9 @@ def register_routes(app, runtime):
         body += ('<section><h2>📊 Качество SSH-серверов</h2>'
                  '<p class="muted">Статистика реальных TCP-проверок через SSH за последние 10 минут. '
                  'Процент успеха рассчитывается по выполненным проверкам, а не по времени доступности.</p>'
+                 '<style>.ssh-mode-badge{display:inline-block;margin-left:6px;padding:1px 5px;'
+                 'border:1px solid var(--accent);border-radius:4px;font-size:11px;'
+                 'font-weight:700}</style>'
                  '<table id="ssh-quality-table"><thead><tr><th>Сервер</th><th>Сейчас</th>'
                  '<th>Мин.</th><th>Средн.</th><th>Макс.</th><th>Успешно</th>'
                  '<th>Ошибки</th><th>Каналы</th><th>Последний успех</th></tr></thead>'
@@ -250,7 +253,16 @@ def register_routes(app, runtime):
             for(const row of payload.servers){
               const tr=document.createElement('tr');
               const stamp=row.last_success?new Date(row.last_success).toLocaleString('ru-RU'):'—';
-              const cells=[row.name,rtt(row.current_rtt_ms),rtt(row.min_rtt_ms),
+              const nameCell=document.createElement('td');
+              nameCell.textContent=row.name;
+              if(row.used_banner_proxy){
+                const badge=document.createElement('span');
+                badge.className='ssh-mode-badge';badge.textContent='RB';
+                badge.title='Подключение установлено через резервный banner proxy';
+                nameCell.appendChild(badge);
+              }
+              tr.appendChild(nameCell);
+              const cells=[rtt(row.current_rtt_ms),rtt(row.min_rtt_ms),
                 rtt(row.avg_rtt_ms),rtt(row.max_rtt_ms),
                 row.success_rate_percent==null?'—':row.success_rate_percent.toLocaleString('ru-RU')+'% ('+row.success+'/'+row.checks+')',
                 row.failures,row.channels,stamp];
@@ -519,7 +531,8 @@ updateDashboard();setInterval(updateDashboard,5000);
             if enrollment:
                 async with attempt.stage('Вход по ключу'):
                     conn = await asyncio.wait_for(
-                        connect_ssh(record, config), timeout=config.ssh_connect_timeout + 2)
+                        connect_ssh(record, config),
+                        timeout=ssh_connection_timeout(config) + 2)
                     conn.close()
                     await conn.wait_closed()
             else:
@@ -801,6 +814,7 @@ updateDashboard();setInterval(updateDashboard,5000);
             rows.append({
                 'id': state['id'], 'name': state['name'],
                 'status': state['status'], 'ready': state['ready'],
+                'used_banner_proxy': state['used_banner_proxy'],
                 'current_rtt_ms': state['latency_ms'],
                 'channels': state['active_channels'],
                 'checks': rtt.get('checks', 0),

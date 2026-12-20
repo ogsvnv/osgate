@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 
 from .database import Admin, Client, SSHServer, Event, hasher
-from .ssh import connect_ssh
+from .ssh import connect_ssh, ssh_connection_timeout
 from .hostkey_trust import HostKeyError, known_host_fingerprints, preview_host_key, verify_and_stage
 from .ssh_setup import SetupAttempt
 from .ssh_onboarding import enroll_public_key
@@ -44,7 +44,7 @@ async def probe_ssh(record, settings, attempt, *, connector=None):
     async with attempt.stage('SSH: ключ хоста и аутентификация'):
         try:
             conn = await asyncio.wait_for(
-                connector(record, settings), timeout=settings.ssh_connect_timeout + 2)
+                connector(record, settings), timeout=ssh_connection_timeout(settings) + 2)
         except asyncssh.HostKeyNotVerifiable:
             fingerprints = await asyncio.to_thread(known_host_fingerprints, record, settings)
             if fingerprints:
@@ -497,8 +497,16 @@ def register_v1_routes(app, runtime):
         require_admin(request)
         from .settings_store import EDITABLE
         body = '<section><form method="post" action="/settings/runtime">' + control(request)
-        for field in EDITABLE:
-            body += esc_input(field, getattr(cfg, field), 'number', True, step='any')
+        for field, (value_type, _, _) in EDITABLE.items():
+            if value_type is bool:
+                checked = ' checked' if getattr(cfg, field) else ''
+                body += (
+                    '<label><input type="checkbox" name="ssh_banner_proxy_enabled" '
+                    f'value="true"{checked}> Резервное SSH-подключение через RB-мост '
+                    '(ожидание баннера)</label>'
+                )
+            else:
+                body += esc_input(field, getattr(cfg, field), 'number', True, step='any')
         return page(request, 'Настройки работы', body + '<button>Сохранить</button></form></section>')
 
     @app.post('/settings/runtime')
