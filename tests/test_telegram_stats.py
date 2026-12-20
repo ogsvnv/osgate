@@ -58,6 +58,7 @@ async def test_telegram_admin_flow_and_stats_api(setup, monkeypatch):
             main=await h.get('/')
             assert 'Качество SSH-серверов' in main.text
             assert "fetch('/api/ssh-stats',{cache:'no-store'})" in main.text
+            assert 'row.used_banner_proxy' in main.text
             assert (await h.get('/api/ssh-stats')).status_code==200
             assert (await h.get('/api/ssh-stats')).headers['cache-control']=='no-store'
             form=await h.get('/settings/telegram')

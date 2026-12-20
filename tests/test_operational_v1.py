@@ -37,10 +37,22 @@ async def test_session_revocation_and_runtime_settings(setup):
             token = re.search(r'name="csrf" value="([^"]+)"',(await h.get('/login')).text).group(1)
             assert (await h.post('/login',data={'csrf':token,'username':'admin','password':'secret-admin-password'})).status_code==303
             token = re.search(r'name="csrf" value="([^"]+)"',(await h.get('/')).text).group(1)
-            settings={k:str(getattr(cfg,k)) for k in EDITABLE}
-            settings['health_check_interval']='3.0'
-            assert (await h.post('/settings/runtime',data={**settings,'csrf':token})).status_code==303
-            assert db.get_setting('health_check_interval')=='3.0'
+            form = await h.get('/settings/runtime')
+            assert 'name="ssh_banner_proxy_enabled"' in form.text
+            assert 'name="ssh_banner_proxy_enabled" value="true" checked' in form.text
+            token = re.search(r'name="csrf" value="([^"]+)"', form.text).group(1)
+            settings = {k: str(getattr(cfg, k)) for k in EDITABLE}
+            settings['health_check_interval'] = '3.0'
+            assert (await h.post('/settings/runtime', data={
+                **settings, 'csrf': token})).status_code == 303
+            assert db.get_setting('health_check_interval') == '3.0'
+            assert db.get_setting('ssh_banner_proxy_enabled') == 'true'
+            # An unchecked browser checkbox is omitted from the submitted form.
+            settings.pop('ssh_banner_proxy_enabled')
+            assert (await h.post('/settings/runtime', data={
+                **settings, 'csrf': token})).status_code == 303
+            assert db.get_setting('ssh_banner_proxy_enabled') == 'false'
+            assert cfg.ssh_banner_proxy_enabled is False
             assert (await h.post('/settings/runtime',data={**settings,'csrf':token,
                                            'health_check_interval':'-1'})).status_code==400
             db.revoke_admin_sessions()
